@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import os
 import sqlite3
 from datetime import datetime
@@ -472,10 +473,15 @@ def catat_pengambilan(tanggal: str, jumlah: int, alasan: str) -> None:
         )
 
 
+def hapus_pengambilan(pid: int) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM pengambilan WHERE id = ?", (pid,))
+
+
 def riwayat_pengambilan() -> pd.DataFrame:
     with get_conn() as conn:
         return pd.read_sql_query(
-            "SELECT tanggal AS Tanggal, jumlah AS Jumlah, alasan AS Alasan FROM pengambilan ORDER BY id DESC",
+            "SELECT id, tanggal AS Tanggal, jumlah AS Jumlah, alasan AS Alasan FROM pengambilan ORDER BY id DESC",
             conn,
         )
 
@@ -538,6 +544,11 @@ def tab_pembayaran():
 
     st.caption(f"Centang = lunas. Iuran {rupiah(IURAN_PER_MINGGU)} per minggu.")
     kolom_minggu = [f"Minggu {w}" for w in range(1, JUMLAH_MINGGU + 1)]
+    # Sertakan sidik daftar mahasiswa pada key agar editor langsung memuat
+    # mahasiswa baru/hapusan tanpa perlu refresh manual.
+    sidik_mhs = hashlib.md5(
+        "|".join(f"{i}:{n}" for i, n in zip(df["id"], df["Nama"])).encode()
+    ).hexdigest()[:10]
     edited = st.data_editor(
         df,
         hide_index=True,
@@ -545,7 +556,7 @@ def tab_pembayaran():
         column_order=["Nama"] + kolom_minggu,
         disabled=["Nama"],
         column_config={k: st.column_config.CheckboxColumn(k) for k in kolom_minggu},
-        key=f"editor_{tahun}_{bulan}",
+        key=f"editor_{tahun}_{bulan}_{sidik_mhs}",
     )
 
     jumlah_lunas = int(edited[kolom_minggu].sum().sum())
@@ -573,6 +584,10 @@ def tab_pembayaran():
 
 
 def tab_pengambilan() -> None:
+    pesan = st.session_state.pop("flash_ambil", None)
+    if pesan:
+        st.success(pesan)
+
     saldo = total_terkumpul() - total_diambil()
     st.markdown(
         f'<p class="teks-saldo">Saldo yang dapat diambil: <b>{rupiah(saldo)}</b></p>',
@@ -594,18 +609,39 @@ def tab_pengambilan() -> None:
             st.error(f"Jumlah melebihi saldo kas ({rupiah(saldo)}).")
         else:
             catat_pengambilan(str(tanggal), int(jumlah), alasan)
-            st.success(f"Pengambilan {rupiah(jumlah)} berhasil dicatat.")
+            st.session_state["flash_ambil"] = f"Pengambilan {rupiah(jumlah)} berhasil dicatat."
+            st.rerun()
 
     st.markdown('<h4 class="judul-merah">Riwayat Pengambilan</h4>', unsafe_allow_html=True)
     riw = riwayat_pengambilan()
     if riw.empty:
         st.info("Belum ada pengambilan uang.")
     else:
-        riw["Jumlah"] = riw["Jumlah"].map(rupiah)
-        st.dataframe(riw, hide_index=True, use_container_width=True)
+        tampil = riw.drop(columns=["id"]).copy()
+        tampil["Jumlah"] = tampil["Jumlah"].map(rupiah)
+        st.dataframe(tampil, hide_index=True, use_container_width=True)
+
+        with st.expander("Hapus pencatatan pengambilan"):
+            pilihan = {
+                f"{r.Tanggal} — {rupiah(int(r.Jumlah))} — {r.Alasan} (ID {int(r.id)})": int(r.id)
+                for r in riw.itertuples(index=False)
+            }
+            pilih = st.selectbox("Pilih catatan yang akan dihapus", list(pilihan.keys()))
+            yakin = st.checkbox("Saya yakin catatan pengambilan ini akan dihapus")
+            if st.button("Hapus Pengambilan"):
+                if not yakin:
+                    st.warning("Centang konfirmasi terlebih dahulu.")
+                else:
+                    hapus_pengambilan(pilihan[pilih])
+                    st.session_state["flash_ambil"] = "Catatan pengambilan berhasil dihapus."
+                    st.rerun()
 
 
 def tab_mahasiswa() -> None:
+    pesan = st.session_state.pop("flash_mhs", None)
+    if pesan:
+        st.success(pesan)
+
     with st.form("form_tambah", clear_on_submit=True):
         nama = st.text_input("Nama mahasiswa")
         kirim = st.form_submit_button("Tambah")
@@ -613,7 +649,8 @@ def tab_mahasiswa() -> None:
         if not nama.strip():
             st.warning("Nama tidak boleh kosong.")
         elif tambah_mahasiswa(nama):
-            st.success(f"{nama.strip()} ditambahkan.")
+            st.session_state["flash_mhs"] = f"{nama.strip()} ditambahkan."
+            st.rerun()
         else:
             st.error("Nama sudah ada.")
 
@@ -637,7 +674,8 @@ def tab_rekap() -> None:
         st.info("Belum ada data.")
         return
 
-    st.metric(f"Total kas {int(tahun)}", rupiah(int(df["Total"].sum())))
+    total_kas = int(df.loc[df["Nama"] != "TOTAL KAS", "Total"].sum())
+    st.metric(f"Total kas {int(tahun)}", rupiah(total_kas))
     fmt = format_rupiah_tampil(df, NAMA_BULAN + ["Total"])
     st.dataframe(fmt, hide_index=True, use_container_width=True)
 
